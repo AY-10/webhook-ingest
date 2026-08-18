@@ -48,3 +48,17 @@ func (c *Cache) Record(accountID string, durationSec int) {
 	s.CallCount++
 	s.TotalDurationSec += int64(durationSec)
 }
+
+// Seed populates the cache from durable storage so the stats endpoint
+// returns correct values immediately after a process restart.
+func (c *Cache) Seed(data map[string]AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for id, st := range data {
+		c.m[id] = &AccountStats{
+			CallCount:        st.CallCount,
+			TotalDurationSec: st.TotalDurationSec,
+		}
+	}
+}

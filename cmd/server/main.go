@@ -39,7 +39,26 @@ func main() {
 	}
 	defer func() { _ = rdb.Close() }()
 
-	svc := ingest.New(st, stats.NewCache(), rdb, log)
+	cache := stats.NewCache()
+
+	// Restore the in-memory cache from Postgres so the stats endpoint
+	// returns correct values immediately, not zeros until the next webhook.
+	allStats, err := st.LoadAllStats(ctx)
+	if err != nil {
+		log.Error("load stats from db", "err", err)
+		os.Exit(1)
+	}
+	seedData := make(map[string]stats.AccountStats, len(allStats))
+	for id, s := range allStats {
+		seedData[id] = stats.AccountStats{
+			CallCount:        s.CallCount,
+			TotalDurationSec: s.TotalDurationSec,
+		}
+	}
+	cache.Seed(seedData)
+	log.Info("stats cache restored", "accounts", len(seedData))
+
+	svc := ingest.New(st, cache, rdb, log)
 	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: httpapi.NewRouter(svc, log)}
 
 	go func() {
@@ -57,7 +76,12 @@ func main() {
 	log.Info("shutting down")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+
+	// Stop accepting new requests first.
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Error("shutdown", "err", err)
+		log.Error("http shutdown", "err", err)
 	}
+
+	// Then wait for in-flight recording jobs to finish.
+	svc.Shutdown(shutdownCtx)
 }
