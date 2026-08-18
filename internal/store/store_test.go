@@ -8,7 +8,7 @@ import (
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
 
-func TestInsertEventThenExists(t *testing.T) {
+func TestIngestEventThenExists(t *testing.T) {
 	s := testutil.NewStore(t)
 	eventID, callID, accountID := testutil.IDs(t, s)
 	ctx := context.Background()
@@ -26,8 +26,12 @@ func TestInsertEventThenExists(t *testing.T) {
 		t.Fatal("expected event to be absent before insert")
 	}
 
-	if err := s.InsertEvent(ctx, evt); err != nil {
-		t.Fatalf("InsertEvent: %v", err)
+	dup, err := s.IngestEvent(ctx, evt)
+	if err != nil {
+		t.Fatalf("IngestEvent: %v", err)
+	}
+	if dup {
+		t.Fatal("first insert should not be a duplicate")
 	}
 
 	exists, err = s.EventExists(ctx, eventID)
