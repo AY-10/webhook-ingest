@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -22,11 +23,15 @@ type Service struct {
 	cache *stats.Cache
 	rdb   *redis.Client
 	log   *slog.Logger
+
+	wg       sync.WaitGroup
+	stopOnce sync.Once
+	stop     chan struct{}
 }
 
 // New builds a Service.
 func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *Service {
-	return &Service{store: s, cache: c, rdb: rdb, log: log}
+	return &Service{store: s, cache: c, rdb: rdb, log: log, stop: make(chan struct{})}
 }
 
 // Stats returns the cached totals for an account.
@@ -37,15 +42,6 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 // Ingest stores a delivery and kicks off processing. Processing runs
 // asynchronously so the provider gets a fast acknowledgement.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {
-	exists, err := s.store.EventExists(ctx, evt.EventID)
-	if err != nil {
-		return err
-	}
-	if exists {
-		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
-		return nil
-	}
-
 	payload, err := json.Marshal(evt)
 	if err != nil {
 		return err
@@ -61,22 +57,29 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 		OccurredAt:   evt.OccurredAt,
 		Payload:      payload,
 	}
-	if err := s.store.InsertEvent(ctx, rec); err != nil {
+
+	dup, err := s.store.IngestEvent(ctx, rec)
+	if err != nil {
 		return err
 	}
-	if err := s.store.UpsertCall(ctx, rec); err != nil {
-		return err
+	if dup {
+		s.log.Info("duplicate delivery ignored", "event_id", evt.EventID)
+		return nil
 	}
-	if err := s.store.IncrementAccountStats(ctx, rec.AccountID, rec.DurationSec); err != nil {
-		return err
-	}
+
 	s.cache.Record(rec.AccountID, rec.DurationSec)
 
 	// Recordings are slow to fetch, so that part does not block the provider.
+	// Use a background context so the work survives after the HTTP response.
 	if rec.RecordingURL != "" {
+		s.wg.Add(1)
 		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
+			defer s.wg.Done()
+			if err := s.processRecording(rec); err != nil {
+				s.log.Error("recording processing failed",
+					"call_id", rec.CallID,
+					"err", err,
+				)
 			}
 		}()
 	}
@@ -84,9 +87,35 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 	return nil
 }
 
+// Shutdown waits for all in-flight recording jobs to finish, bounded by ctx.
+func (s *Service) Shutdown(ctx context.Context) {
+	s.stopOnce.Do(func() { close(s.stop) })
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.log.Info("all recording jobs finished")
+	case <-ctx.Done():
+		s.log.Warn("shutdown timeout, some recording jobs may be lost")
+	}
+}
+
 // processRecording downloads and transcodes the call recording, then marks
-// the call as done.
-func (s *Service) processRecording(ctx context.Context, rec store.Event) error {
+// the call as done. It uses a background context so it is not tied to the
+// HTTP request lifetime.
+func (s *Service) processRecording(rec store.Event) error {
+	// Respect shutdown signals: if stop is closed, skip work.
+	select {
+	case <-s.stop:
+		return nil
+	default:
+	}
+
 	time.Sleep(recordingWork)
-	return s.store.MarkRecordingProcessed(ctx, rec.CallID)
+	return s.store.MarkRecordingProcessed(context.Background(), rec.CallID)
 }
