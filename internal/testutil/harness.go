@@ -61,6 +61,34 @@ func NewStore(t *testing.T) *store.Store {
 // Postgres and Redis, and returns it alongside the store for assertions.
 func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
+	_, st, _ := NewServerFull(t)
+	return st.srv, st.store
+}
+
+// TestServer bundles everything a test might need.
+type TestServer struct {
+	srv   *httptest.Server
+	store *store.Store
+	svc   *ingest.Service
+	cache *stats.Cache
+}
+
+// Srv returns the httptest server.
+func (ts *TestServer) Srv() *httptest.Server { return ts.srv }
+
+// Store returns the underlying store.
+func (ts *TestServer) Store() *store.Store { return ts.store }
+
+// Svc returns the ingest service.
+func (ts *TestServer) Svc() *ingest.Service { return ts.svc }
+
+// Cache returns the stats cache.
+func (ts *TestServer) Cache() *stats.Cache { return ts.cache }
+
+// NewServerFull starts an in-process HTTP server and returns all components
+// so tests can exercise shutdown, cache, etc.
+func NewServerFull(t *testing.T) (*slog.Logger, *TestServer, *store.Store) {
+	t.Helper()
 	cfg := config.Load()
 
 	s := NewStore(t)
@@ -72,9 +100,12 @@ func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := ingest.New(s, stats.NewCache(), rdb, log)
+	cache := stats.NewCache()
+	svc := ingest.New(s, cache, rdb, log)
 
 	srv := httptest.NewServer(httpapi.NewRouter(svc, log))
 	t.Cleanup(srv.Close)
-	return srv, s
+
+	ts := &TestServer{srv: srv, store: s, svc: svc, cache: cache}
+	return log, ts, s
 }
